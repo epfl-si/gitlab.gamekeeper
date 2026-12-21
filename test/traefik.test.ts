@@ -187,6 +187,39 @@ test('deriveTraefikObjects: any number of bases, any shape', () => {
   }
 });
 
+test('deriveTraefikObjects: never derives from its own output (no cascade)', () => {
+  // Regression: the derived overlay inherits its base's labels —
+  // including the derive selector's — so the discovery selector matches
+  // it on the next run. Deriving from it again would cascade
+  // (<base>-response-headers-dynamic-response-headers-dynamic) and the
+  // Role's resourceNames would (rightly) 403 the PATCH. Managed-by
+  // objects are not base material.
+  const overlay = {
+    apiVersion: 'traefik.io/v1alpha1',
+    kind: 'IngressRoute',
+    metadata: {
+      name: `gitlab-webservice-cloudflare${RESPONSE_HEADERS_SUFFIX}`,
+      namespace: 'gitlab-test',
+      uid: 'overlay-uid',
+      labels: {
+        'gitlab.gamekeeper/derive': 'true',
+        [MANAGED_BY_LABEL]: MANAGED_BY_VALUE,
+      },
+    },
+    spec: {
+      routes: [{ kind: 'Rule', match: 'PathPrefix(`/`) && Host(`gitlab-test.epfl.ch`)', services: [{ name: 'svc' }] }],
+    },
+  } as unknown as K8sObject;
+
+  const objects = deriveTraefikObjects('gitlab-test', [cloudflareBase(), overlay], REGEX);
+  const names = objects.map((o) => o.metadata.name);
+  assert.deepEqual(names, [
+    CACHE_MIDDLEWARE_NAME,
+    `gitlab-webservice-cloudflare${RESPONSE_HEADERS_SUFFIX}`,
+  ]);
+  assert.ok(!names.some((n) => n.endsWith(`${RESPONSE_HEADERS_SUFFIX}${RESPONSE_HEADERS_SUFFIX}`)));
+});
+
 test('neutralizeUnselected: leftovers become never-matching, server fields stripped', () => {
   const current = deriveTraefikObjects('gitlab-test', [cloudflareBase()], REGEX);
   const currentNames = new Set(current.map((o) => o.metadata.name));

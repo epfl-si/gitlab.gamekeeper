@@ -35,6 +35,15 @@ export const CACHE_MIDDLEWARE_NAME = 'archive-cache-headers';
 export const MANAGED_BY_LABEL = 'app.kubernetes.io/managed-by';
 export const MANAGED_BY_VALUE = 'gitlab-gamekeeper';
 
+/** True for this program's own output (the derived overlays and the
+ * middleware). Such objects must never be treated as base material:
+ * the derived routes inherit their base's labels — including the
+ * derive selector's — so a naive discovery would cascade
+ * (<base>-response-headers-dynamic-response-headers-dynamic, …). */
+export function isManagedByUs(object: K8sObject): boolean {
+  return object.metadata.labels?.[MANAGED_BY_LABEL] === MANAGED_BY_VALUE;
+}
+
 const LABELS: Record<string, string> = {
   [MANAGED_BY_LABEL]: MANAGED_BY_VALUE,
   'app.kubernetes.io/name': 'gitlab-gamekeeper',
@@ -72,6 +81,7 @@ export function deriveTraefikObjects(
 ): K8sObject[] {
   const effectiveRegex = regex ?? NEVER_MATCH_REGEX;
   const derived = bases
+    .filter((base) => !isManagedByUs(base))
     .filter((base) => Array.isArray(base.spec.routes) && base.spec.routes.length > 0)
     .map((base): K8sObject => {
       const rules = base.spec.routes as Array<Record<string, unknown>>;

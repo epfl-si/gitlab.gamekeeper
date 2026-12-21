@@ -19,6 +19,7 @@ import { aggregateByRepo, selectRepos, buildArchivePathRegex, type PathCountRow 
 import {
   deriveTraefikObjects,
   neutralizeUnselected,
+  isManagedByUs,
   MANAGED_BY_LABEL,
   MANAGED_BY_VALUE,
 } from './traefik.ts';
@@ -69,12 +70,15 @@ export async function run(env: Env = process.env): Promise<{
 
   // 4. The regex, and the objects that carry it. The Traefik plumbing
   // (hosts, lanes, services, TLS) is configuration-as-code: discover
-  // the labeled base routes and derive the overlay from them.
+  // the labeled base routes and derive the overlay from them. Our own
+  // output (the derived overlays carry managed-by, and with it the
+  // base's derive label) is never base material.
   const selected = selectRepos(counts, visibility, cfg.minRequests, cfg.topN);
   const regex = buildArchivePathRegex(selected);
-  const bases = cfg.dryRun
+  const bases = (cfg.dryRun
     ? []
-    : await listIngressRoutes(cfg.k8sNamespace, cfg.baseRouteSelector);
+    : await listIngressRoutes(cfg.k8sNamespace, cfg.baseRouteSelector)
+  ).filter((object) => !isManagedByUs(object));
   const objects = deriveTraefikObjects(cfg.k8sNamespace, bases, regex);
   // Converge: derived routes whose base left the selector's scope are
   // neutralized (never-match), not deleted — deleting a base garbage-
