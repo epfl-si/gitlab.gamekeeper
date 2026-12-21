@@ -65,7 +65,7 @@ export async function run(env: Env = process.env): Promise<{
   // 4. The regex, and the objects that carry it.
   const selected = selectRepos(counts, visibility, cfg.minRequests, cfg.topN);
   const regex = buildArchivePathRegex(selected);
-  const objects = desiredTraefikObjects(cfg.k8sNamespace, cfg.cfHost, regex);
+  const objects = desiredTraefikObjects(cfg.k8sNamespace, cfg.routeHost, regex);
 
   for (const [repo, requests] of candidates) {
     log('info', `candidate ${repo}: ${requests} requests, ` +

@@ -6,7 +6,14 @@ export interface Config {
   cfApiToken: string;
   cfAccountId: string;
   cfZoneId: string;
+
+  // The hostname that the Cloudflare API is queried about.
   cfHost: string;
+
+  // The hostname that the managed IngressRoutes may claim. Defaults
+  // to `cfHost` if not set, but should be overridden for testing
+  // (otherwise the IngressRoutes will steal production traffic!)
+  routeHost: string;
 
   // GitLab — queried anonymously, on purpose: "anonymous can fetch it" is
   // the ground truth for "safe to cache at the edge". No token needed.
@@ -57,6 +64,10 @@ export function loadConfig(env: Env = process.env): Config {
     cfAccountId: required(env, 'CF_ACCOUNT_ID'),
     cfZoneId: required(env, 'CF_ZONE_ID'),
     cfHost: env.CF_HOST ?? 'gitlab.epfl.ch',
+
+    // What the edge-cache IngressRoutes may claim (see routeHost above):
+    // independent from what Cloudflare is asked about (cfHost).
+    routeHost: env.ROUTE_HOST ?? env.CF_HOST ?? 'gitlab.epfl.ch',
 
     gitlabUrl: (env.GITLAB_URL ?? 'https://gitlab.epfl.ch').replace(/\/+$/, ''),
 
