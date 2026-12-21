@@ -2,6 +2,14 @@
 
 export type InfluxValue = string | number | boolean;
 
+/** Flatten a free-form message into one Influx-line-safe string value:
+ *  whitespace collapsed (a raw newline would split the line-protocol
+ *  payload into garbage lines), length capped. */
+export function singleLine(message: string, maxLength = 160): string {
+  const flat = message.replace(/\s+/g, ' ').trim();
+  return flat.length > maxLength ? `${flat.slice(0, maxLength - 3)}...` : flat;
+}
+
 export function influxLine(
   measurement: string,
   tags: Record<string, InfluxValue> = {},

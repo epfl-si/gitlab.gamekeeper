@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { influxLine, pushInfluxLines } from '../src/metrics.ts';
+import { influxLine, pushInfluxLines, singleLine } from '../src/metrics.ts';
 
 test('influxLine: integers get the i suffix, floats stay bare, strings quote', () => {
   const line = influxLine('run', { host: 'gitlab.epfl.ch' }, {
@@ -31,4 +31,31 @@ test('influxLine: booleans render bare', () => {
 test('pushInfluxLines: skips when URL empty (no network)', async () => {
   assert.equal(await pushInfluxLines('', ['m v=1i']), false);
   assert.equal(await pushInfluxLines(undefined, ['m v=1i']), false);
+});
+
+test('singleLine: flattens whitespace (line protocol is newline-delimited)', () => {
+  assert.equal(
+    singleLine('boom\n  at step 4\tdetails = x'),
+    'boom at step 4 details = x',
+  );
+});
+
+test('singleLine: caps length with an ellipsis marker', () => {
+  const long = singleLine('a'.repeat(300));
+  assert.equal(long.length, 160);
+  assert.ok(long.endsWith('...'));
+});
+
+test('failure telemetry line: success=0 with a sanitized error field', () => {
+  const line = influxLine('gitlab_gamekeeper_run', { host: 'gitlab.epfl.ch' }, {
+    success: 0,
+    duration_ms: 4211,
+    error: singleLine(' VictoriaMetrics write 403: forbidden\napply failed '),
+  });
+  assert.equal(
+    line,
+    'gitlab_gamekeeper_run,host=gitlab.epfl.ch ' +
+      'success=0i,duration_ms=4211i,' +
+      'error="VictoriaMetrics write 403: forbidden apply failed"',
+  );
 });

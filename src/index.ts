@@ -11,6 +11,8 @@
 //      code owns the plumbing: hosts, lanes, services, TLS); reconcile
 //      convergently — this program never deletes anything.
 //   5. Push what happened to VictoriaMetrics for the Grafana dashboard.
+//      Failed runs push success=0 too — a hole in the dashboard must
+//      never be the only trace of a broken run.
 
 import { createHash } from 'node:crypto';
 import { loadConfig } from './config.ts';
@@ -24,7 +26,7 @@ import {
   MANAGED_BY_VALUE,
 } from './traefik.ts';
 import { checkVisibility } from './gitlab.ts';
-import { listIngressRoutes, ssaApply } from './k8s.ts';import { influxLine, pushInfluxLines } from './metrics.ts';
+import { listIngressRoutes, ssaApply } from './k8s.ts';import { influxLine, pushInfluxLines, singleLine } from './metrics.ts';
 
 function log(kind: string, message: string): void {
   console.log(JSON.stringify({ t: new Date().toISOString(), level: kind, msg: message }));
@@ -49,6 +51,38 @@ export async function run(env: Env = process.env): Promise<{
   edge: EdgeStats | null;
 }> {
   const startedAt = Date.now();
+  try {
+    return await converge(env, startedAt);
+  } catch (error) {
+    // A failed run must still be visible in Grafana: push success=0,
+    // best effort — the telemetry must never mask the original error.
+    // Then rethrow so the job still exits non-zero.
+    try {
+      const pushed = await pushInfluxLines(env.VM_WRITE_URL, [
+        influxLine('gitlab_gamekeeper_run', { host: env.CF_HOST ?? 'unknown' }, {
+          success: 0,
+          duration_ms: Date.now() - startedAt,
+          error: singleLine(errorMessage(error)),
+        }),
+      ]);
+      if (pushed) {
+        log('info', 'failure metrics pushed (run_success=0)');
+      } else {
+        log('warn', 'failure metrics push skipped (VM_WRITE_URL unset)');
+      }
+    } catch (pushError) {
+      log('warn', `failure metrics push failed: ${errorMessage(pushError)}`);
+    }
+    throw error;
+  }
+}
+
+/** One convergent pass over the run book (the body of run()). */
+async function converge(env: Env, startedAt: number): Promise<{
+  regex: string | null;
+  selected: string[];
+  edge: EdgeStats | null;
+}> {
   const cfg = loadConfig(env);
   log('info', `gitlab-gamekeeper starting (host=${cfg.cfHost}, window=${cfg.windowDays}d, ` +
     `min=${cfg.minRequests}, top=${cfg.topN}${cfg.dryRun ? ', DRY RUN' : ''})`);
