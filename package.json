@@ -1,0 +1,19 @@
+{
+  "name": "gitlab-gamekeeper",
+  "version": "0.1.0",
+  "description": "Keeps the Traefik edge-cache IngressRoute regex for GitLab /-/archive/ paths in sync with reality: Cloudflare edge analytics (read-only) ∩ anonymous GitLab visibility.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "test": "node --test \"test/*.test.ts\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "typescript": "^5"
+  }
+}
