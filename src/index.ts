@@ -6,19 +6,24 @@
 //   2. Bucket paths → repositories; keep the heavy hitters.
 //   3. GitLab API, anonymously: is each candidate project public?
 //      (Anonymous-visible is the ground truth for edge-cacheability.)
-//   4. Rebuild the Traefik path regex and server-side-apply the
-//      Middleware + the two lane-preserving IngressRoutes (or delete
-//      them when the list is empty).
+//   4. Rebuild the Traefik path regex and derive the overlay
+//      IngressRoutes from the labeled "base" routes (configuration-as-
+//      code owns the plumbing: hosts, lanes, services, TLS); reconcile
+//      convergently — this program never deletes anything.
 //   5. Push what happened to VictoriaMetrics for the Grafana dashboard.
 
 import { createHash } from 'node:crypto';
 import { loadConfig } from './config.ts';
 import { topArchivePathsQuery, edgeCacheRatioQuery, sqlQuery, type EdgeRatioRow } from './cloudflare.ts';
 import { aggregateByRepo, selectRepos, buildArchivePathRegex, type PathCountRow } from './regex.ts';
-import { desiredTraefikObjects, MANAGED_OBJECT_NAMES } from './traefik.ts';
+import {
+  deriveTraefikObjects,
+  neutralizeUnselected,
+  MANAGED_BY_LABEL,
+  MANAGED_BY_VALUE,
+} from './traefik.ts';
 import { checkVisibility } from './gitlab.ts';
-import { ssaApply, deleteObjects } from './k8s.ts';
-import { influxLine, pushInfluxLines } from './metrics.ts';
+import { listIngressRoutes, ssaApply } from './k8s.ts';import { influxLine, pushInfluxLines } from './metrics.ts';
 
 function log(kind: string, message: string): void {
   console.log(JSON.stringify({ t: new Date().toISOString(), level: kind, msg: message }));
@@ -62,34 +67,59 @@ export async function run(env: Env = process.env): Promise<{
     candidates.map(([repo]) => repo),
   );
 
-  // 4. The regex, and the objects that carry it.
+  // 4. The regex, and the objects that carry it. The Traefik plumbing
+  // (hosts, lanes, services, TLS) is configuration-as-code: discover
+  // the labeled base routes and derive the overlay from them.
   const selected = selectRepos(counts, visibility, cfg.minRequests, cfg.topN);
   const regex = buildArchivePathRegex(selected);
-  const objects = desiredTraefikObjects(cfg.k8sNamespace, cfg.routeHost, regex);
+  const bases = cfg.dryRun
+    ? []
+    : await listIngressRoutes(cfg.k8sNamespace, cfg.baseRouteSelector);
+  const objects = deriveTraefikObjects(cfg.k8sNamespace, bases, regex);
+  // Converge: derived routes whose base left the selector's scope are
+  // neutralized (never-match), not deleted — deleting a base garbage-
+  // collects its derivatives via ownerReference.
+  const existing = cfg.dryRun
+    ? []
+    : await listIngressRoutes(
+        cfg.k8sNamespace,
+        `${MANAGED_BY_LABEL}=${MANAGED_BY_VALUE}`,
+      );
+  const neutralized = neutralizeUnselected(
+    existing,
+    new Set(objects.map((object) => object.metadata.name)),
+  );
 
   for (const [repo, requests] of candidates) {
     log('info', `candidate ${repo}: ${requests} requests, ` +
       `public=${visibility.get(repo) ? 'yes' : 'no'}`);
   }
+  log('info', cfg.dryRun
+    ? 'DRY RUN: base-route discovery skipped'
+    : bases.length > 0
+      ? `base routes: ${bases.map((base) =>
+          `${base.metadata.name} (${(base.spec.routes as unknown[]).length} rules)`).join(', ')}`
+      : 'no base routes match the selector — overlays will be neutralized');
   log('info', regex
     ? `target regex (${regex.length} chars, ${selected.length} repos): ${regex}`
-    : 'no qualifying public repos — managed objects will be removed');
+    : 'no qualifying public repos — derived overlays will be neutralized');
 
   if (cfg.dryRun) {
     console.log(JSON.stringify(objects, null, 2));
-  } else if (objects.length > 0) {
-    const applied = await ssaApply(cfg.k8sNamespace, objects);
-    log('info', `applied: ${applied.join(', ')}`);
   } else {
-    const deleted = await deleteObjects(
-      cfg.k8sNamespace,
-      'IngressRoute',
-      [MANAGED_OBJECT_NAMES.routeCloudflare, MANAGED_OBJECT_NAMES.routeAbuse],
-    );
-    deleted.push(
-      ...(await deleteObjects(cfg.k8sNamespace, 'Middleware', [MANAGED_OBJECT_NAMES.middleware])),
-    );
-    log('info', `deleted: ${deleted.join(', ')}`);
+    const applied = await ssaApply(cfg.k8sNamespace, [...objects, ...neutralized]);
+    log('info', `applied: ${applied.join(', ')}`);
+    // Safety valve: with repos selected but no bases to carry them, the
+    // edge-cache decision silently would not take effect — configuration
+    // drift (missing labels?) that gitsible should be told about. The
+    // safe state is already applied above (neutralized overlays).
+    if (regex && bases.length === 0) {
+      throw new Error(
+        `BASE_ROUTE_SELECTOR (${cfg.baseRouteSelector}) matched no ` +
+          'IngressRoutes though repositories were selected — check the ' +
+          'gitlab.gamekeeper/derive labels in routing.yml',
+      );
+    }
   }
 
   // 5. Telemetry — best effort; must never fail the run.

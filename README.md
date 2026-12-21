@@ -20,8 +20,10 @@ flowchart LR
     gl --> filter
 
     regex --> mw["Middleware/archive-cache-headers<br>Cache-Control: public, max-age=300"]
-    regex --> irc["IngressRoute/archive-cache-cloudflare<br>Host + PathRegexp(regex) → cloudflare lane"]
-    regex --> ira["IngressRoute/archive-cache-abuse<br>same + CF-IPCountry=CN → abuse lane"]
+    bases["IngressRoutes labeled<br>gitlab.gamekeeper/derive=true<br>(configuration-as-code)"] --> disc["discover base routes<br>(label selector)"]
+    disc --> deriv["derive overlay per base:<br>&lt;base&gt;-response-headers-dynamic<br>every match && PathRegexp(regex)"]
+    deriv -. "ownerReference" .-> bases
+    deriv --> mw
 
     tick -. "run/repo/edge-hit metrics" .-> vm["VictoriaMetrics<br>(Grafana → gitlab-grafana)"]
 ```
@@ -33,6 +35,31 @@ permissions.
 The runtime has **zero npm dependencies** — k8s API is reached over
 `node:https` using the pod's service account, everything else over
 `fetch`.
+
+### Routing: derived overlay routes
+
+The program owns **no routing plumbing of its own**. The hosts,
+swim-lanes, services and TLS live in configuration-as-code
+(`routing.yml` in the ops repo), whose "base" IngressRoutes carry the
+label `gitlab.gamekeeper/derive=true`. Every tick, the program:
+
+1. lists the bases through the label selector (`BASE_ROUTE_SELECTOR`),
+2. derives one overlay route per base, named
+   `<base>-response-headers-dynamic`, copying the base wholesale
+   (services, TLS, entrypoints, per-rule middlewares) and tacking
+   `&& PathRegexp(<regex>)` onto every rule's match,
+3. applies them (plus the `archive-cache-headers` middleware) by
+   server-side apply.
+
+The derived match is strictly longer than its base's, so Træfik's
+rule-length ordering makes the overlay win without `spec.priority`.
+Each overlay carries an **ownerReference** to its base: deleting a
+base garbage-collects its derivatives, and the program needs no delete
+RBAC at all. Overlay routes whose base left the selector's scope are
+**neutralized** (their matches replaced by a never-matching sentinel),
+never deleted — reconciliation is purely convergent, and when no regex
+applies (no qualifying repos) the overlays stay but match nothing, so
+traffic falls through to the base catch-all.
 
 The source code is **TypeScript, without a build step.** This
 restricts the project's acceptable use of TypeScript to the so-called
@@ -46,10 +73,10 @@ subset of it.
 |---|---|
 | `src/config.ts` | env → config (the CronJob's env is the single source) |
 | `src/regex.ts` | pure logic: bucket paths → repos → regex (tested) |
-| `src/traefik.ts` | pure logic: the 3 Kubernetes objects as data (tested via regex) |
+| `src/traefik.ts` | pure logic: overlay derivation + neutralization from the base routes (tested) |
 | `src/cloudflare.ts` | SQL Analytics client (Zone-Tag scoped queries) |
 | `src/gitlab.ts` | anonymous visibility checks (fail-closed) |
-| `src/k8s.ts` | zero-dep in-cluster client; server-side apply, fieldManager=gitlab-gamekeeper |
+| `src/k8s.ts` | zero-dep in-cluster client; list (discovery) + server-side apply, fieldManager=gitlab-gamekeeper |
 | `src/metrics.ts` | Influx line protocol push → VictoriaMetrics |
 | `src/index.ts` | orchestration; DRY_RUN=1 prints objects instead of applying |
 | `test/` | `node --test "test/*.test.ts"` (zero test dependencies) |

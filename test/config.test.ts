@@ -8,10 +8,9 @@ const BASE_ENV = {
   CF_ZONE_ID: 'z',
 } as Record<string, string>;
 
-test('loadConfig defaults: cfHost, routeHost, gitlabUrl follow production', () => {
+test('loadConfig defaults: cfHost, gitlabUrl follow production', () => {
   const cfg = loadConfig({ ...BASE_ENV });
   assert.equal(cfg.cfHost, 'gitlab.epfl.ch');
-  assert.equal(cfg.routeHost, 'gitlab.epfl.ch');
   assert.equal(cfg.gitlabUrl, 'https://gitlab.epfl.ch');
   assert.equal(cfg.k8sNamespace, 'gitlab');
   assert.equal(cfg.vmWriteUrl, '');
@@ -21,24 +20,21 @@ test('loadConfig defaults: cfHost, routeHost, gitlabUrl follow production', () =
   assert.equal(cfg.dryRun, false);
 });
 
-test('loadConfig: CF_HOST steers the inquiry, ROUTE_HOST the managed routes', () => {
-  // Test-stage shape: ask Cloudflare/GitLab about production, but only
-  // ever claim the stage's own hostname in IngressRoutes.
-  const cfg = loadConfig({
-    ...BASE_ENV,
-    CF_HOST: 'gitlab.epfl.ch',
-    GITLAB_URL: 'https://gitlab.epfl.ch',
-    ROUTE_HOST: 'gitlab-test.epfl.ch',
-    K8S_NAMESPACE: 'gitlab-test',
-  });
-  assert.equal(cfg.cfHost, 'gitlab.epfl.ch');
-  assert.equal(cfg.routeHost, 'gitlab-test.epfl.ch');
-  assert.equal(cfg.k8sNamespace, 'gitlab-test');
+test('loadConfig: BASE_ROUTE_SELECTOR defaults to the routing.yml label', () => {
+  const cfg = loadConfig({ ...BASE_ENV });
+  assert.equal(cfg.baseRouteSelector, 'gitlab.gamekeeper/derive=true');
 });
 
-test('loadConfig: ROUTE_HOST falls back to CF_HOST when unset', () => {
-  const cfg = loadConfig({ ...BASE_ENV, CF_HOST: 'gitlab.example.org' });
-  assert.equal(cfg.routeHost, 'gitlab.example.org');
+test('loadConfig: BASE_ROUTE_SELECTOR is overridable', () => {
+  // Lets a fork or a canary namespace pick its own set of base lanes
+  // without touching the program.
+  const cfg = loadConfig({
+    ...BASE_ENV,
+    BASE_ROUTE_SELECTOR: 'gitlab.gamekeeper/derive=canary',
+    K8S_NAMESPACE: 'gitlab-test',
+  });
+  assert.equal(cfg.baseRouteSelector, 'gitlab.gamekeeper/derive=canary');
+  assert.equal(cfg.k8sNamespace, 'gitlab-test');
 });
 
 test('loadConfig strips trailing slashes from GITLAB_URL', () => {

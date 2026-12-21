@@ -1,24 +1,23 @@
 // The Kubernetes objects this program manages, as pure data.
 //
-// Design notes (carried over from the OUT0013539 cache-analysis):
+// Design notes:
 //
-//  * Only *public* repositories may appear in the regex: the edge serves
-//    a cached response to anyone holding the URL, so a cached private
-//    repo archive would leak its contents. The caller guarantees the
-//    repo list is anonymous-visible.
-//  * The regex pins 40-hex SHAs only — branch archives never match.
-//  * `?path=` subdirectory archives differ in content; the Traefik
-//    regex intentionally ignores the query string (only the path is
-//    matched) — content variance lives at the cache-key level, not here.
-//  * Two IngressRoutes, preserving the swim-lane split of
-//    IngressRoute/gitlab-webservice-cloudflare (routing.yml): CN-country
-//    requests keep going to the `abuse` lane, everything else to the
-//    `cloudflare` lane. No explicit `spec.priority`: this cluster's
-//    Traefik CRD does not declare the field (server rejects it with
-//    "field not declared in schema"). Precedence comes from Traefik's
-//    rule-length ordering instead — our matches are strictly longer
-//    than the lane routers' `PathPrefix(`/`) && Host(...)``, so the
-//    archive routers win (see the length test in test/traefik.test.ts).
+//  * The Traefik plumbing — hosts, swim-lanes, services, TLS — lives in
+//    configuration-as-code (routing.yml). This program holds no opinion
+//    about it: it discovers the labeled "base" IngressRoutes at run time
+//    (label selector from BASE_ROUTE_SELECTOR) and derives an overlay
+//    route per base by tacking `&& PathRegexp(<regex>)` onto every
+//    rule's match. The derived route copies the base wholesale
+//    (services, TLS, entrypoints, per-rule middlewares), so the
+//    swim-lane split (e.g. CN-country traffic to the abuse lane) keeps
+//    working without this program knowing that lanes exist.
+//  * The derived match is strictly longer than its base's, so Træfik's
+//    rule-length ordering makes the overlay win — without spec.priority,
+//    which this cluster's CRD does not declare.
+//  * Every derived route carries an ownerReference to its base: deleting
+//    a base (lane reorg) garbage-collects the derivative. blockOwner-
+//    Deletion stays false — the base remains freely deletable, and this
+//    program holds no delete RBAC at all (see neutralizeUnselected).
 //  * The Middleware sets `Cache-Control: public, max-age=300` — the
 //    one header GitLab itself refuses to send. Cloudflare's default
 //    origin-respecting caching then picks the response up (tar.gz/zip
@@ -26,72 +25,135 @@
 
 import type { K8sObject } from './k8s.ts';
 
-export const MANAGED_OBJECT_NAMES = {
-  middleware: 'archive-cache-headers',
-  routeCloudflare: 'archive-cache-cloudflare',
-  routeAbuse: 'archive-cache-abuse',
-} as const;
+/** Suffix of the derived (overlay) IngressRoutes. */
+export const RESPONSE_HEADERS_SUFFIX = '-response-headers-dynamic';
+
+/** The one piece of routing policy this program owns: the response
+ * header that makes Cloudflare cache archive responses. */
+export const CACHE_MIDDLEWARE_NAME = 'archive-cache-headers';
+
+export const MANAGED_BY_LABEL = 'app.kubernetes.io/managed-by';
+export const MANAGED_BY_VALUE = 'gitlab-gamekeeper';
 
 const LABELS: Record<string, string> = {
+  [MANAGED_BY_LABEL]: MANAGED_BY_VALUE,
   'app.kubernetes.io/name': 'gitlab-gamekeeper',
-  'app.kubernetes.io/managed-by': 'gitlab-gamekeeper',
 };
 
 const CACHE_CONTROL_VALUE = 'public, max-age=300';
 
-export function desiredTraefikObjects(
-  namespace: string,
-  host: string,
-  regex: string | null,
-): K8sObject[] {
-  if (!regex) return [];
+/** Matches nothing: the sentinel for "no regex" (no qualifying repos)
+ * and for derived routes whose base left the selector's scope. The
+ * route stays but is inert; traffic falls through to the base
+ * catch-all, which is configuration-as-code's failsafe. */
+const NEVER_MATCH_REGEX = '^$';
 
-  const labels = { ...LABELS };
-  const laneRoute = (name: string, match: string, service: string): K8sObject => ({
+export function cacheMiddleware(namespace: string): K8sObject {
+  return {
     apiVersion: 'traefik.io/v1alpha1',
-    kind: 'IngressRoute',
-    metadata: {
-      name,
-      namespace,
-      labels,
-      annotations: { 'kubernetes.io/ingress.class': 'traefik' },
-    },
+    kind: 'Middleware',
+    metadata: { name: CACHE_MIDDLEWARE_NAME, namespace, labels: { ...LABELS } },
     spec: {
-      entryPoints: ['websecure'],
-      routes: [
-        {
-          kind: 'Rule',
-          match,
-          middlewares: [{ name: MANAGED_OBJECT_NAMES.middleware }],
-          services: [{ name: service, port: 8181 }],
-        },
-      ],
-      tls: { secretName: 'gitlab-tls' },
-    },
-  });
-
-  const hostAndPath = `Host(\`${host}\`) && PathRegexp(\`${regex}\`)`;
-
-  return [
-    {
-      apiVersion: 'traefik.io/v1alpha1',
-      kind: 'Middleware',
-      metadata: { name: MANAGED_OBJECT_NAMES.middleware, namespace, labels },
-      spec: {
-        headers: {
-          customResponseHeaders: { 'Cache-Control': CACHE_CONTROL_VALUE },
-        },
+      headers: {
+        customResponseHeaders: { 'Cache-Control': CACHE_CONTROL_VALUE },
       },
     },
-    laneRoute(
-      MANAGED_OBJECT_NAMES.routeCloudflare,
-      hostAndPath,
-      'gitlab-webservice-cloudflare',
-    ),
-    laneRoute(
-      MANAGED_OBJECT_NAMES.routeAbuse,
-      `${hostAndPath} && Header(\`CF-IPCountry\`, \`CN\`)`,
-      'gitlab-webservice-abuse',
-    ),
-  ];
+  };
+}
+
+/** The overlay objects for the given bases: the cache-header middleware
+ * plus one derived IngressRoute per base (bases without rules are
+ * skipped). `regex === null` derives never-matching overlays — nothing
+ * is cached until a qualifying repo shows up. */
+export function deriveTraefikObjects(
+  namespace: string,
+  bases: readonly K8sObject[],
+  regex: string | null,
+): K8sObject[] {
+  const effectiveRegex = regex ?? NEVER_MATCH_REGEX;
+  const derived = bases
+    .filter((base) => Array.isArray(base.spec.routes) && base.spec.routes.length > 0)
+    .map((base): K8sObject => {
+      const rules = base.spec.routes as Array<Record<string, unknown>>;
+      return {
+        apiVersion: base.apiVersion,
+        kind: base.kind,
+        metadata: {
+          name: `${base.metadata.name}${RESPONSE_HEADERS_SUFFIX}`,
+          namespace,
+          labels: { ...base.metadata.labels, ...LABELS },
+          annotations: base.metadata.annotations,
+          ...(base.metadata.uid
+            ? {
+                ownerReferences: [
+                  {
+                    apiVersion: base.apiVersion,
+                    kind: base.kind,
+                    name: base.metadata.name,
+                    uid: base.metadata.uid,
+                  },
+                ],
+              }
+            : {}),
+        },
+        spec: {
+          ...base.spec,
+          routes: rules.map((rule) => ({
+            ...rule,
+            match: `${rule.match} && PathRegexp(\`${effectiveRegex}\`)`,
+            middlewares: [
+              ...((rule.middlewares as Array<Record<string, unknown>>) ?? []),
+              { name: CACHE_MIDDLEWARE_NAME },
+            ],
+          })),
+        },
+      };
+    });
+  return [cacheMiddleware(namespace), ...derived];
+}
+
+/** Server-side apply must not echo server-set fields back; strip them
+ * from an object as read from the API. */
+function stripServerFields(object: K8sObject): K8sObject {
+  const {
+    uid: _uid,
+    resourceVersion: _rv,
+    creationTimestamp: _ct,
+    managedFields: _mf,
+    generation: _gen,
+    selfLink: _self,
+    ...metadata
+  } = object.metadata as Record<string, unknown> & typeof object.metadata;
+  const { status: _status, ...rest } = object as unknown as Record<string, unknown>;
+  return { ...(rest as unknown as K8sObject), metadata };
+}
+
+/** Reconcile the leftovers: derived routes this run did NOT derive
+ * (their base left the selector's scope — ownerReferences only
+ * garbage-collect on base *deletion*) are re-applied as never-matching.
+ * The objects stay; the API server removes them once their base is
+ * deleted. */
+export function neutralizeUnselected(
+  existing: readonly K8sObject[],
+  currentNames: ReadonlySet<string>,
+): K8sObject[] {
+  return existing
+    .filter((object) => !currentNames.has(object.metadata.name))
+    .map((object) => {
+      const rules = object.spec.routes as Array<Record<string, unknown>> | undefined;
+      return {
+        ...stripServerFields(object),
+        spec: {
+          ...object.spec,
+          ...(Array.isArray(rules)
+            ? {
+                routes: rules.map((rule) => ({
+                  ...rule,
+                  match: `PathRegexp(\`${NEVER_MATCH_REGEX}\`)`,
+                })),
+              }
+            : {}),
+        },
+      };
+    });
 }

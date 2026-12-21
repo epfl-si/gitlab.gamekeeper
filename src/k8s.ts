@@ -29,8 +29,15 @@ export interface K8sObject {
   metadata: {
     name: string;
     namespace: string;
+    uid?: string;
     labels?: Record<string, string>;
     annotations?: Record<string, string>;
+    ownerReferences?: Array<{
+      apiVersion: string;
+      kind: string;
+      name: string;
+      uid: string;
+    }>;
   };
   spec: Record<string, unknown>;
 }
@@ -136,21 +143,18 @@ export async function ssaApply(
   return applied;
 }
 
-/** Delete managed objects (when the repo list becomes empty). */
-export async function deleteObjects(
+/** List IngressRoutes in a namespace, filtered by label selector.
+ * Returns the raw API items (uid, resourceVersion, … included) — the
+ * caller strips server fields before applying anything back. */
+export async function listIngressRoutes(
   namespace: string,
-  kind: string,
-  names: readonly string[],
-): Promise<string[]> {
+  labelSelector: string,
+): Promise<K8sObject[]> {
   const ctx = serviceAccountContext();
-  const deleted: string[] = [];
-  for (const name of names) {
-    try {
-      await request(ctx, 'DELETE', objectPath(namespace, kind, name));
-      deleted.push(`${kind}/${name}`);
-    } catch (error) {
-      if (!(error instanceof Error && error.message.includes(' 404'))) throw error;
-    }
-  }
-  return deleted;
+  const path =
+    `/apis/${API_GROUP}/${API_VERSION}/namespaces/${namespace}/ingressroutes` +
+    `?labelSelector=${encodeURIComponent(labelSelector)}`;
+  const body = await request(ctx, 'GET', path);
+  const parsed = JSON.parse(body) as { items?: K8sObject[] };
+  return parsed.items ?? [];
 }

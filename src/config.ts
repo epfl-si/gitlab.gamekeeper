@@ -10,10 +10,13 @@ export interface Config {
   // The hostname that the Cloudflare API is queried about.
   cfHost: string;
 
-  // The hostname that the managed IngressRoutes may claim. Defaults
-  // to `cfHost` if not set, but should be overridden for testing
-  // (otherwise the IngressRoutes will steal production traffic!)
-  routeHost: string;
+  // Label selector over the IngressRoutes this program derives its
+  // overlay routes from (routing.yml labels the base lanes). All the
+  // plumbing — hosts, swim-lanes, services, TLS — lives in
+  // configuration-as-code; this program only tacks its archive-path
+  // regex onto the bases' matches, so it can never claim a host or
+  // service of its own.
+  baseRouteSelector: string;
 
   // GitLab — queried anonymously, on purpose: "anonymous can fetch it" is
   // the ground truth for "safe to cache at the edge". No token needed.
@@ -65,9 +68,9 @@ export function loadConfig(env: Env = process.env): Config {
     cfZoneId: required(env, 'CF_ZONE_ID'),
     cfHost: env.CF_HOST ?? 'gitlab.epfl.ch',
 
-    // What the edge-cache IngressRoutes may claim (see routeHost above):
-    // independent from what Cloudflare is asked about (cfHost).
-    routeHost: env.ROUTE_HOST ?? env.CF_HOST ?? 'gitlab.epfl.ch',
+    // The labeled base IngressRoutes (routing.yml) that the overlay
+    // routes are derived from.
+    baseRouteSelector: env.BASE_ROUTE_SELECTOR ?? 'gitlab.gamekeeper/derive=true',
 
     gitlabUrl: (env.GITLAB_URL ?? 'https://gitlab.epfl.ch').replace(/\/+$/, ''),
 

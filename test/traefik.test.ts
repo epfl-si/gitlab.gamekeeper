@@ -1,6 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { desiredTraefikObjects, MANAGED_OBJECT_NAMES } from '../src/traefik.ts';
+import {
+  deriveTraefikObjects,
+  neutralizeUnselected,
+  RESPONSE_HEADERS_SUFFIX,
+  CACHE_MIDDLEWARE_NAME,
+  MANAGED_BY_LABEL,
+  MANAGED_BY_VALUE,
+} from '../src/traefik.ts';
 import type { K8sObject } from '../src/k8s.ts';
 
 const REGEX = '^/(pizarro/qemu)/-/archive/[0-9a-f]{40}/';
@@ -13,6 +20,38 @@ interface Route {
   services: { name: string }[];
 }
 
+/** A faithful copy of `IngressRoute/gitlab-webservice-cloudflare` from
+ * routing.yml: two rules — CN-country traffic to the abuse lane, plain
+ * traffic to the cloudflare lane — on the websecure entrypoint. */
+function cloudflareBase(): K8sObject {
+  return {
+    apiVersion: 'traefik.io/v1alpha1',
+    kind: 'IngressRoute',
+    metadata: {
+      name: 'gitlab-webservice-cloudflare',
+      namespace: 'gitlab-test',
+      uid: 'base-uid-1',
+      annotations: { 'kubernetes.io/ingress.class': 'traefik' },
+    },
+    spec: {
+      entryPoints: ['websecure'],
+      routes: [
+        {
+          kind: 'Rule',
+          match: 'PathPrefix(`/`) && Host(`gitlab-test.epfl.ch`) && Header(`CF-IPCountry`, `CN`)',
+          services: [{ name: 'gitlab-webservice-abuse', port: 8181 }],
+        },
+        {
+          kind: 'Rule',
+          match: 'PathPrefix(`/`) && Host(`gitlab-test.epfl.ch`)',
+          services: [{ name: 'gitlab-webservice-cloudflare', port: 8181 }],
+        },
+      ],
+      tls: { secretName: 'gitlab-tls' },
+    },
+  };
+}
+
 function find(objects: K8sObject[], kind: string, name: string): K8sObject {
   const object = objects.find((o) => o.kind === kind && o.metadata.name === name);
   assert.ok(object, `${kind}/${name} not among ${objects.map((o) => o.kind)}`);
@@ -23,62 +62,193 @@ function routesOf(object: K8sObject): Route[] {
   return object.spec.routes as Route[];
 }
 
-test('desiredTraefikObjects: null regex means no objects at all', () => {
-  assert.deepEqual(desiredTraefikObjects('gitlab', 'gitlab.epfl.ch', null), []);
-});
-
-test('desiredTraefikObjects: middleware injects the Cache-Control header', () => {
-  const objects = desiredTraefikObjects('gitlab', 'gitlab.epfl.ch', REGEX);
-  const middleware = find(objects, 'Middleware', MANAGED_OBJECT_NAMES.middleware);
+test('deriveTraefikObjects: always yields the cache-header middleware', () => {
+  const objects = deriveTraefikObjects('gitlab-test', [cloudflareBase()], REGEX);
+  const middleware = find(objects, 'Middleware', CACHE_MIDDLEWARE_NAME);
   const headers = (middleware.spec.headers as { customResponseHeaders: Record<string, string> })
     .customResponseHeaders;
   assert.deepEqual(headers, { 'Cache-Control': 'public, max-age=300' });
+  assert.equal(middleware.metadata.namespace, 'gitlab-test');
+  assert.equal(middleware.metadata.labels?.[MANAGED_BY_LABEL], MANAGED_BY_VALUE);
 });
 
-test('desiredTraefikObjects: routes claim the given host (never another stage\'s)', () => {
-  // The host argument is what the IngressRoutes claim: the caller
-  // decides (test stage must claim its own host, cf. config.routeHost).
-  for (const host of ['gitlab.epfl.ch', 'gitlab-test.epfl.ch']) {
-    const objects = desiredTraefikObjects('gitlab-test', host, REGEX);
-    const routeObjects = objects.filter((o) => o.kind === 'IngressRoute');
-    assert.equal(routeObjects.length, 2);
-    for (const routeObject of routeObjects) {
-      assert.equal(routeObject.metadata.namespace, 'gitlab-test');
-      for (const route of routesOf(routeObject)) {
-        assert.ok(route.match.includes(`Host(\`${host}\`)`), `${host} missing in: ${route.match}`);
-        assert.ok(route.match.includes(`PathRegexp(\`${REGEX}\`)`));
-      }
-    }
+test('deriveTraefikObjects: one overlay per base, named <base>-response-headers-dynamic', () => {
+  const base = cloudflareBase();
+  const objects = deriveTraefikObjects('gitlab-test', [base], REGEX);
+  const derived = find(objects, 'IngressRoute', `gitlab-webservice-cloudflare${RESPONSE_HEADERS_SUFFIX}`);
+  assert.equal(derived.metadata.namespace, 'gitlab-test');
+  assert.equal(derived.apiVersion, base.apiVersion);
+  assert.equal(derived.kind, base.kind);
+});
+
+test('deriveTraefikObjects: overlay is owned by its base', () => {
+  // Deleting a base garbage-collects the derivative; the program needs
+  // no delete RBAC of its own.
+  const objects = deriveTraefikObjects('gitlab-test', [cloudflareBase()], REGEX);
+  const derived = find(objects, 'IngressRoute', `gitlab-webservice-cloudflare${RESPONSE_HEADERS_SUFFIX}`);
+  assert.deepEqual(derived.metadata.ownerReferences, [{
+    apiVersion: 'traefik.io/v1alpha1',
+    kind: 'IngressRoute',
+    name: 'gitlab-webservice-cloudflare',
+    uid: 'base-uid-1',
+  }]);
+});
+
+test('deriveTraefikObjects: every rule match gains the archive regex', () => {
+  const objects = deriveTraefikObjects('gitlab-test', [cloudflareBase()], REGEX);
+  const derived = find(objects, 'IngressRoute', `gitlab-webservice-cloudflare${RESPONSE_HEADERS_SUFFIX}`);
+  const routes = routesOf(derived);
+  assert.equal(routes.length, 2);
+  const [cnRoute, plainRoute] = routes;
+  assert.ok(cnRoute && plainRoute);
+  assert.equal(
+    cnRoute.match,
+    'PathPrefix(`/`) && Host(`gitlab-test.epfl.ch`) && Header(`CF-IPCountry`, `CN`)' +
+      ` && PathRegexp(\`${REGEX}\`)`,
+  );
+  assert.equal(
+    plainRoute.match,
+    'PathPrefix(`/`) && Host(`gitlab-test.epfl.ch`)' +
+      ` && PathRegexp(\`${REGEX}\`)`,
+  );
+});
+
+test('deriveTraefikObjects: lane services copied verbatim (CN → abuse)', () => {
+  // The program holds no opinion about lanes: whatever the base says,
+  // the overlay repeats.
+  const objects = deriveTraefikObjects('gitlab-test', [cloudflareBase()], REGEX);
+  const derived = find(objects, 'IngressRoute', `gitlab-webservice-cloudflare${RESPONSE_HEADERS_SUFFIX}`);
+  const [cnLane, plainLane] = routesOf(derived);
+  assert.ok(cnLane && plainLane);
+  assert.deepEqual(cnLane.services, [{ name: 'gitlab-webservice-abuse', port: 8181 }]);
+  assert.deepEqual(plainLane.services, [{ name: 'gitlab-webservice-cloudflare', port: 8181 }]);
+  assert.deepEqual(derived.spec.entryPoints, ['websecure']);
+  assert.deepEqual(derived.spec.tls, { secretName: 'gitlab-tls' });
+  assert.deepEqual(derived.metadata.annotations, { 'kubernetes.io/ingress.class': 'traefik' });
+});
+
+test('deriveTraefikObjects: cache middleware appended after the base\'s own', () => {
+  const base = cloudflareBase();
+  const baseRoutes = base.spec.routes as Route[];
+  const plainRule = baseRoutes[1];
+  assert.ok(plainRule);
+  plainRule.middlewares = [{ name: 'some-existing-mw' }];
+  const objects = deriveTraefikObjects('gitlab-test', [base], REGEX);
+  const derived = find(objects, 'IngressRoute', `gitlab-webservice-cloudflare${RESPONSE_HEADERS_SUFFIX}`);
+  const [cnRule, plainOut] = routesOf(derived);
+  assert.ok(cnRule && plainOut);
+  assert.deepEqual(cnRule.middlewares, [{ name: CACHE_MIDDLEWARE_NAME }]);
+  assert.deepEqual(plainOut.middlewares, [{ name: 'some-existing-mw' }, { name: CACHE_MIDDLEWARE_NAME }]);
+});
+
+test('deriveTraefikObjects: null regex yields never-matching overlays', () => {
+  // Better no regex at all than a broken overlay: the derived routes
+  // stay but match nothing, and the base catch-all serves traffic.
+  const objects = deriveTraefikObjects('gitlab-test', [cloudflareBase()], null);
+  const derived = find(objects, 'IngressRoute', `gitlab-webservice-cloudflare${RESPONSE_HEADERS_SUFFIX}`);
+  for (const route of routesOf(derived)) {
+    assert.ok(route.match.endsWith(' && PathRegexp(`^$`)'), route.match);
   }
 });
 
-test('desiredTraefikObjects: lane split (CN → abuse) and explicit priority', () => {
-  const objects = desiredTraefikObjects('gitlab', 'gitlab.epfl.ch', REGEX);
-  const cloudflare = find(objects, 'IngressRoute', MANAGED_OBJECT_NAMES.routeCloudflare);
-  const abuse = find(objects, 'IngressRoute', MANAGED_OBJECT_NAMES.routeAbuse);
+test('deriveTraefikObjects: base labels ride along, managed-by added', () => {
+  const base = cloudflareBase();
+  base.metadata.labels = { 'lane': 'cloudflare' };
+  const objects = deriveTraefikObjects('gitlab-test', [base], REGEX);
+  const derived = find(objects, 'IngressRoute', `gitlab-webservice-cloudflare${RESPONSE_HEADERS_SUFFIX}`);
+  assert.deepEqual(derived.metadata.labels, {
+    'lane': 'cloudflare',
+    [MANAGED_BY_LABEL]: MANAGED_BY_VALUE,
+    'app.kubernetes.io/name': 'gitlab-gamekeeper',
+  });
+});
 
-  const [plainRoute] = routesOf(cloudflare);
-  assert.ok(plainRoute);
-  assert.ok(!plainRoute.match.includes('CF-IPCountry'));
-  assert.equal(plainRoute.services[0]?.name, 'gitlab-webservice-cloudflare');
+test('deriveTraefikObjects: base without rules is skipped', () => {
+  const empty = cloudflareBase();
+  empty.metadata.name = 'gitlab-webservice-empty';
+  empty.spec.routes = [];
+  const objects = deriveTraefikObjects('gitlab-test', [empty], REGEX);
+  assert.equal(objects.filter((o) => o.kind === 'IngressRoute').length, 0);
+});
 
-  const [cnRoute] = routesOf(abuse);
-  assert.ok(cnRoute);
-  assert.ok(cnRoute.match.includes('Header(`CF-IPCountry`, `CN`)'));
-  assert.equal(cnRoute.services[0]?.name, 'gitlab-webservice-abuse');
+test('deriveTraefikObjects: any number of bases, any shape', () => {
+  // Lane-count agnostic: two differently-shaped bases → two overlays.
+  const other = cloudflareBase();
+  other.metadata.name = 'gitlab-webservice-internal';
+  other.metadata.uid = 'base-uid-2';
+  other.spec.entryPoints = ['gitlab-internal'];
+  const objects = deriveTraefikObjects('gitlab-test', [cloudflareBase(), other], REGEX);
+  const routeObjects = objects.filter((o) => o.kind === 'IngressRoute');
+  assert.equal(routeObjects.length, 2);
+  for (const routeObject of routeObjects) {
+    assert.ok(routeObject.metadata.name.endsWith(RESPONSE_HEADERS_SUFFIX));
+    assert.equal(routeObject.metadata.ownerReferences?.[0]?.uid, routeObject.metadata.name ===
+      `gitlab-webservice-cloudflare${RESPONSE_HEADERS_SUFFIX}` ? 'base-uid-1' : 'base-uid-2');
+  }
+});
 
-  // No explicit spec.priority (the CRD doesn't declare it): precedence
-  // must come from Traefik's rule-length ordering, so every managed
-  // match has to out-length the longest lane-router rule it competes
-  // with (PathPrefix + Host + the CN header, cf. routing.yml).
-  const longestLaneRule =
-    `PathPrefix(\`/\`) && Host(\`gitlab.epfl.ch\`) && Header(\`CF-IPCountry\`, \`CN\`)`;
-  assert.ok(plainRoute.match.length > longestLaneRule.length,
-    `match too short to win by rule length: ${plainRoute.match}`);
-  assert.ok(cnRoute.match.length > longestLaneRule.length,
-    `match too short to win by rule length: ${cnRoute.match}`);
+test('neutralizeUnselected: leftovers become never-matching, server fields stripped', () => {
+  const current = deriveTraefikObjects('gitlab-test', [cloudflareBase()], REGEX);
+  const currentNames = new Set(current.map((o) => o.metadata.name));
 
-  // Both lanes carry the cache-header middleware:
-  assert.deepEqual(plainRoute.middlewares, [{ name: MANAGED_OBJECT_NAMES.middleware }]);
-  assert.deepEqual(cnRoute.middlewares, [{ name: MANAGED_OBJECT_NAMES.middleware }]);
+  // A stale overlay from a base that left the selector's scope, as the
+  // API server would list it (server-set fields included).
+  const stale = {
+    apiVersion: 'traefik.io/v1alpha1',
+    kind: 'IngressRoute',
+    metadata: {
+      name: `gitlab-webservice-old${RESPONSE_HEADERS_SUFFIX}`,
+      namespace: 'gitlab-test',
+      uid: 'stale-uid',
+      resourceVersion: '12345',
+      creationTimestamp: '2026-01-01T00:00:00Z',
+      managedFields: [{ manager: 'gitlab-gamekeeper' }],
+      labels: { [MANAGED_BY_LABEL]: MANAGED_BY_VALUE },
+      ownerReferences: [{ apiVersion: 'traefik.io/v1alpha1', kind: 'IngressRoute', name: 'gitlab-webservice-old', uid: 'old-uid' }],
+    },
+    spec: {
+      entryPoints: ['websecure'],
+      routes: [{ kind: 'Rule', match: 'PathPrefix(`/`) && Host(`gitlab.epfl.ch`)', services: [{ name: 'svc' }] }],
+    },
+    status: { conditions: [] },
+  } as unknown as K8sObject;
+
+  const neutralized = neutralizeUnselected([...current, stale], currentNames);
+  assert.equal(neutralized.length, 1);
+  const [staleOut] = neutralized;
+  assert.ok(staleOut);
+  assert.equal(staleOut.metadata.name, `gitlab-webservice-old${RESPONSE_HEADERS_SUFFIX}`);
+
+  // The sentinel replaces the whole match: the stale overlay can never
+  // grab traffic, whatever host it used to claim.
+  const [sentinelRoute] = routesOf(staleOut);
+  assert.ok(sentinelRoute);
+  assert.equal(sentinelRoute.match, 'PathRegexp(`^$`)');
+  // Services and ownership stay (the object is the same, just inert);
+  // server-set fields must not be echoed back by a server-side apply.
+  assert.deepEqual(sentinelRoute.services, [{ name: 'svc' }]);
+  assert.ok(!('uid' in staleOut.metadata));
+  assert.ok(!('resourceVersion' in staleOut.metadata));
+  assert.ok(!('managedFields' in staleOut.metadata));
+  assert.ok(!('status' in staleOut));
+  assert.deepEqual(staleOut.metadata.ownerReferences?.[0]?.name, 'gitlab-webservice-old');
+});
+
+test('neutralizeUnselected: keeps everything current untouched', () => {
+  const current = deriveTraefikObjects('gitlab-test', [cloudflareBase()], REGEX);
+  const names = new Set(current.map((o) => o.metadata.name));
+  assert.deepEqual(neutralizeUnselected(current, names), []);
+});
+
+test('neutralizeUnselected: object without routes (middleware shape) tolerated', () => {
+  const [middleware] = deriveTraefikObjects('gitlab-test', [], REGEX);
+  assert.ok(middleware);
+  const names = new Set([`unrelated${RESPONSE_HEADERS_SUFFIX}`]);
+  const neutralized = neutralizeUnselected([middleware], names);
+  // No spec.routes → left as-is apart from the server-field strip.
+  assert.equal(neutralized.length, 1);
+  const [neutralizedMw] = neutralized;
+  assert.ok(neutralizedMw);
+  assert.equal(neutralizedMw.metadata.name, CACHE_MIDDLEWARE_NAME);
+  assert.deepEqual(neutralizedMw.spec.headers, middleware.spec.headers);
 });
