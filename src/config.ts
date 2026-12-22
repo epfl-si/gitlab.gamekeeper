@@ -18,6 +18,13 @@ export interface Config {
   // service of its own.
   baseRouteSelector: string;
 
+  // The Middleware the derived overlay routes reference by name. The
+  // object itself is owned by configuration-as-code (routing.yml),
+  // which also sets this variable — the program and the routing
+  // config must agree on the name, so it is mandatory (fail fast at
+  // startup) rather than hardcoded.
+  immutableCacheMiddlewareName: string;
+
   // GitLab — queried anonymously, on purpose: "anonymous can fetch it" is
   // the ground truth for "safe to cache at the edge". No token needed.
   gitlabUrl: string;
@@ -71,6 +78,12 @@ export function loadConfig(env: Env = process.env): Config {
     // The labeled base IngressRoutes (routing.yml) that the overlay
     // routes are derived from.
     baseRouteSelector: env.BASE_ROUTE_SELECTOR ?? 'gitlab.gamekeeper/derive=true',
+
+    // Mandatory: the name of the Middleware object the derived
+    // overlays should reference. (That Middleware should set a
+    // Cache-Control header on archive responses, which GitLab itself
+    // refuses to do.)
+    immutableCacheMiddlewareName: required(env, 'IMMUTABLE_CACHE_MIDDLEWARE_NAME'),
 
     gitlabUrl: (env.GITLAB_URL ?? 'https://gitlab.epfl.ch').replace(/\/+$/, ''),
 

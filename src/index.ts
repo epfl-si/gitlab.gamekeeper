@@ -113,7 +113,7 @@ async function converge(env: Env, startedAt: number): Promise<{
     ? []
     : await listIngressRoutes(cfg.k8sNamespace, cfg.baseRouteSelector)
   ).filter((object) => !isManagedByUs(object));
-  const objects = deriveTraefikObjects(cfg.k8sNamespace, bases, regex);
+  const objects = deriveTraefikObjects(cfg.k8sNamespace, bases, regex, cfg.immutableCacheMiddlewareName);
   // Converge: derived routes whose base left the selector's scope are
   // neutralized (never-match), not deleted — deleting a base garbage-
   // collects its derivatives via ownerReference.

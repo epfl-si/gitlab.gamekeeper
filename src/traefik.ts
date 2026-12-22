@@ -18,25 +18,24 @@
 //    a base (lane reorg) garbage-collects the derivative. blockOwner-
 //    Deletion stays false — the base remains freely deletable, and this
 //    program holds no delete RBAC at all (see neutralizeUnselected).
-//  * The Middleware sets `Cache-Control: public, max-age=300` — the
-//    one header GitLab itself refuses to send. Cloudflare's default
-//    origin-respecting caching then picks the response up (tar.gz/zip
-//    are in CF's default cached-extension list).
+//  * The derived routes reference a Middleware, whose name arrives as
+//    the mandatory IMMUTABLE_CACHE_MIDDLEWARE_NAME environment
+//    variable. (The configuration-as-code ought to ensure that) that
+//    Middleware sets `Cache-Control` on archive responses (the one
+//    header GitLab itself refuses to send), to an essentially
+//    infinite `max-age`, given that the URLs matched by the
+//    `PathRegexp`s point to immutable objects.
 
 import type { K8sObject } from './k8s.ts';
 
 /** Suffix of the derived (overlay) IngressRoutes. */
 export const RESPONSE_HEADERS_SUFFIX = '-response-headers-dynamic';
 
-/** The one piece of routing policy this program owns: the response
- * header that makes Cloudflare cache archive responses. */
-export const CACHE_MIDDLEWARE_NAME = 'archive-cache-headers';
-
 export const MANAGED_BY_LABEL = 'app.kubernetes.io/managed-by';
 export const MANAGED_BY_VALUE = 'gitlab-gamekeeper';
 
-/** True for this program's own output (the derived overlays and the
- * middleware). Such objects must never be treated as base material:
+/** True for this program's own output (the derived overlays). Such
+ * objects must never be treated as base material:
  * the derived routes inherit their base's labels — including the
  * derive selector's — so a naive discovery would cascade
  * (<base>-response-headers-dynamic-response-headers-dynamic, …). */
@@ -49,35 +48,25 @@ const LABELS: Record<string, string> = {
   'app.kubernetes.io/name': 'gitlab-gamekeeper',
 };
 
-const CACHE_CONTROL_VALUE = 'public, max-age=300';
-
 /** Matches nothing: the sentinel for "no regex" (no qualifying repos)
  * and for derived routes whose base left the selector's scope. The
  * route stays but is inert; traffic falls through to the base
  * catch-all, which is configuration-as-code's failsafe. */
 const NEVER_MATCH_REGEX = '^$';
 
-export function cacheMiddleware(namespace: string): K8sObject {
-  return {
-    apiVersion: 'traefik.io/v1alpha1',
-    kind: 'Middleware',
-    metadata: { name: CACHE_MIDDLEWARE_NAME, namespace, labels: { ...LABELS } },
-    spec: {
-      headers: {
-        customResponseHeaders: { 'Cache-Control': CACHE_CONTROL_VALUE },
-      },
-    },
-  };
-}
-
-/** The overlay objects for the given bases: the cache-header middleware
- * plus one derived IngressRoute per base (bases without rules are
- * skipped). `regex === null` derives never-matching overlays — nothing
- * is cached until a qualifying repo shows up. */
+/** The overlay objects for the given bases: one derived IngressRoute
+ * per base (bases without rules are skipped), each rule referencing
+ * the Middleware named by `immutableCacheMiddlewareName` — a name
+ * handed in by the caller (from the mandatory
+ * IMMUTABLE_CACHE_MIDDLEWARE_NAME env var), never hardcoded here, so
+ * the routing config and this program cannot drift apart silently.
+ * `regex === null` derives never-matching overlays — nothing is
+ * cached until a qualifying repo shows up. */
 export function deriveTraefikObjects(
   namespace: string,
   bases: readonly K8sObject[],
   regex: string | null,
+  immutableCacheMiddlewareName: string,
 ): K8sObject[] {
   const effectiveRegex = regex ?? NEVER_MATCH_REGEX;
   const derived = bases
@@ -113,13 +102,13 @@ export function deriveTraefikObjects(
             match: `${rule.match} && PathRegexp(\`${effectiveRegex}\`)`,
             middlewares: [
               ...((rule.middlewares as Array<Record<string, unknown>>) ?? []),
-              { name: CACHE_MIDDLEWARE_NAME },
+              { name: immutableCacheMiddlewareName },
             ],
           })),
         },
       };
     });
-  return [cacheMiddleware(namespace), ...derived];
+  return derived;
 }
 
 /** Server-side apply must not echo server-set fields back; strip them

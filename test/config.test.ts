@@ -6,6 +6,7 @@ const BASE_ENV = {
   CF_API_TOKEN: 't',
   CF_ACCOUNT_ID: 'a',
   CF_ZONE_ID: 'z',
+  IMMUTABLE_CACHE_MIDDLEWARE_NAME: 'imagine-a-caching-middleware-here',
 } as Record<string, string>;
 
 test('loadConfig defaults: cfHost, gitlabUrl follow production', () => {
@@ -44,6 +45,21 @@ test('loadConfig strips trailing slashes from GITLAB_URL', () => {
 
 test('loadConfig rejects missing required variables', () => {
   assert.throws(() => loadConfig({}), /Missing required environment variable/);
+});
+
+test('loadConfig: IMMUTABLE_CACHE_MIDDLEWARE_NAME is mandatory (no default)', () => {
+  // Configuration-as-code owns the Middleware object; the program is
+  // told its name. A silent fallback here would derive routes that
+  // reference a middleware the routing config never defined — Traefik
+  // refuses to install such routes wholesale, and edge caching would
+  // quietly vanish. Fail fast instead.
+  const { IMMUTABLE_CACHE_MIDDLEWARE_NAME: _omit, ...without } = BASE_ENV;
+  assert.throws(
+    () => loadConfig(without),
+    /Missing required environment variable: IMMUTABLE_CACHE_MIDDLEWARE_NAME/,
+  );
+  const cfg = loadConfig({ ...without, IMMUTABLE_CACHE_MIDDLEWARE_NAME: 'custom-cache-mw' });
+  assert.equal(cfg.immutableCacheMiddlewareName, 'custom-cache-mw');
 });
 
 test('loadConfig rejects negative integers', () => {

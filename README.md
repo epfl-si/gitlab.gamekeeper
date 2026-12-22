@@ -19,7 +19,7 @@ flowchart LR
     cf --> agg
     gl --> filter
 
-    regex --> mw["Middleware/archive-cache-headers<br>Cache-Control: public, max-age=300"]
+    regex --> mw["Middleware/immutable-cache-headers<br>Cache-Control: public, max-age=300"]
     bases["IngressRoutes labeled<br>gitlab.gamekeeper/derive=true<br>(configuration-as-code)"] --> disc["discover base routes<br>(label selector)"]
     disc --> deriv["derive overlay per base:<br>&lt;base&gt;-response-headers-dynamic<br>every match && PathRegexp(regex)"]
     deriv -. "ownerReference" .-> bases
@@ -48,7 +48,7 @@ label `gitlab.gamekeeper/derive=true`. Every tick, the program:
    `<base>-response-headers-dynamic`, copying the base wholesale
    (services, TLS, entrypoints, per-rule middlewares) and tacking
    `&& PathRegexp(<regex>)` onto every rule's match,
-3. applies them (plus the `archive-cache-headers` middleware) by
+3. applies them (plus the `immutable-cache-headers` middleware) by
    server-side apply.
 
 The derived match is strictly longer than its base's, so Træfik's
